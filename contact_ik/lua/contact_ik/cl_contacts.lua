@@ -8,7 +8,11 @@ local weapons=CreateClientConVar("contact_ik_weapons","1",true,false,"Allow the 
 local nativeCarry=CreateClientConVar("contact_ik_native_carry","1",true,false,"Follow objects held with native Use, without changing pickup physics")
 local npcs=CreateClientConVar("contact_ik_npcs","1",true,false,"Pose compatible native humanoid NPCs")
 local proximity=CreateClientConVar("contact_ik_distance","10",true,false,"Contact proximity in model-scaled Source units",2,24)
-local range=CreateClientConVar("contact_ik_range","900",true,false,"Maximum entity evaluation distance",128,2000)
+local EVALUATION_DISTANCE_MIN,EVALUATION_DISTANCE_MAX=128,10000
+local MAX_PASSIVE_ACTORS=128
+local range=CreateClientConVar("contact_ik_range","900",true,false,"Maximum entity evaluation distance",EVALUATION_DISTANCE_MIN,EVALUATION_DISTANCE_MAX)
+local actorLimit=CreateClientConVar("contact_ik_max_actors","16",true,false,"Maximum simultaneous passive Contact IK subjects, including the local player",1,MAX_PASSIVE_ACTORS)
+local updateInterval=CreateClientConVar("contact_ik_update_interval","0.1",true,false,"Seconds between contact discovery polls; poses still follow anchors every rendered frame",.05,.5)
 local fade=CreateClientConVar("contact_ik_fade_time","0.45",true,false,"Passive contact fade-out duration",.15,1.5)
 local settling=CreateClientConVar("contact_ik_finger_settle","0.25",true,false,"Subtle passive finger settling strength",0,1)
 local speedBrace=CreateClientConVar("contact_ik_speed_brace","1",true,false,"Respond more firmly when approaching a surface")
@@ -30,6 +34,7 @@ local grace=.12
 local owner={}
 local active=setmetatable({}, {__mode="k"})
 local candidates={} local nextDiscovery,nextTick=0,0 local cursor=1
+local previousLimit,previousLocal
 K.PassiveReports=setmetatable({}, {__mode="k"})
 K.PassiveStats={entities=0,traces=0,updates=0}
 
@@ -134,7 +139,56 @@ local function retireCarry(ent,c)
 end
 function K.FindNativeCarryContacts(ent,held,allowed,previous)
     local contacts={} local scale=ent:GetModelScale() local ignored=filter(ent)
-    local center=held:WorldSpaceCenter() local radius=held:BoundingRadius()
+    -- Carry adapters may expose the visible child of an invisible physics
+    -- carrier. The held entity remains the native anchor and controller.
+    local visual=hook.Run("ContactIK.CarryVisualEntity",ent,held)
+    if not IsValid(visual) or visual==held or visual:IsDormant() then visual=nil end
+    if visual and K.PrepareCarryVisual then K.PrepareCarryVisual(held,visual) end
+    -- WorldSpaceCenter uses unrotated collision bounds on some parented NPCs;
+    -- transform the local OBB center so tilted and inverted bodies aim correctly.
+    local center=visual and visual:LocalToWorld((visual:OBBMins()+visual:OBBMaxs())*.5) or held:WorldSpaceCenter()
+    local radius=(visual or held):BoundingRadius()
+    -- Prefer the visible model's animated hitboxes to its broad collision
+    -- hull. Capture only this update's bone matrices; never cache animation.
+    local hitboxes={} local boundsLow,boundsHigh
+    if visual and visual.GetHitBoxCount and visual.GetHitBoxBone and visual.GetHitBoxBounds then
+        local count=math.min(visual:GetHitBoxCount(0) or 0,32)
+        local scale=visual:GetModelScale()
+        for box=0,count-1 do
+            local bone=visual:GetHitBoxBone(box,0)
+            local low,high=visual:GetHitBoxBounds(box,0)
+            local matrix=bone and visual:GetBoneMatrix(bone)
+            if matrix and low and high then
+                local pos,ang=matrix:GetTranslation(),matrix:GetAngles()
+                low,high=low*scale,high*scale
+                local mid=LocalToWorld((low+high)*.5,angle_zero,pos,ang)
+                hitboxes[#hitboxes+1]={pos=pos,ang=ang,low=low,high=high,center=mid}
+                for _,x in ipairs({low.x,high.x}) do for _,y in ipairs({low.y,high.y}) do for _,z in ipairs({low.z,high.z}) do
+                    local point=LocalToWorld(Vector(x,y,z),angle_zero,pos,ang)
+                    if not boundsLow then boundsLow,boundsHigh=Vector(point),Vector(point) else
+                        boundsLow.x=math.min(boundsLow.x,point.x) boundsLow.y=math.min(boundsLow.y,point.y) boundsLow.z=math.min(boundsLow.z,point.z)
+                        boundsHigh.x=math.max(boundsHigh.x,point.x) boundsHigh.y=math.max(boundsHigh.y,point.y) boundsHigh.z=math.max(boundsHigh.z,point.z)
+                    end
+                end end end
+            end
+        end
+    end
+    local function carryTrace(start,endpoint)
+        if not visual then return trace({start=start,endpos=endpoint,filter=ignored,mask=MASK_SOLID},false) end
+        local point,normal,fraction
+        if #hitboxes>0 then
+            for _,box in ipairs(hitboxes) do
+                local p,n,f=util.IntersectRayWithOBB(start,endpoint-start,box.pos,box.ang,box.low,box.high)
+                if p and f and f>=0 and f<=1 and (not fraction or f<fraction) then point,normal,fraction=p,n,f end
+            end
+        else
+            point,normal,fraction=util.IntersectRayWithOBB(start,endpoint-start,visual:GetPos(),visual:GetAngles(),visual:OBBMins(),visual:OBBMaxs())
+        end
+        if not point or not normal or not fraction or fraction<0 or fraction>1 then return end
+        local block=trace({start=start,endpos=point,filter={ent,held,visual},mask=MASK_SOLID},false)
+        if block.Hit or block.StartSolid or block.AllSolid then return end
+        return {Hit=true,StartSolid=false,Entity=held,HitPos=point,HitNormal=normal}
+    end
     for index=1,2 do
         local a=allowed[index] and K.SensingArm(ent,index)
         if a then
@@ -143,12 +197,20 @@ function K.FindNativeCarryContacts(ent,held,allowed,previous)
                 and prior.targetScale==held:GetModelScale() then prior=resolve(ent,prior) else prior=nil end
             local endpoints={}
             if prior then endpoints[#endpoints+1]=prior.point-prior.normal*2*scale end
-            local nearest=held:NearestPoint(a.root)
-            endpoints[#endpoints+1]=nearest+(nearest-a.root):GetNormalized()*(radius*2+4*scale)
+            local closest,dist
+            for _,box in ipairs(hitboxes) do
+                local d=a.root:DistToSqr(box.center)
+                if not dist or d<dist then closest,dist=box.center,d end
+            end
+            if closest then endpoints[#endpoints+1]=closest+(closest-a.root):GetNormalized()*8*scale end
+            if not visual then
+                local nearest=held:NearestPoint(a.root)
+                endpoints[#endpoints+1]=nearest+(nearest-a.root):GetNormalized()*(radius*2+4*scale)
+            end
             endpoints[#endpoints+1]=center
             for attempt,endpoint in ipairs(endpoints) do
-                local ray=trace({start=a.root,endpos=endpoint,filter=ignored,mask=MASK_SOLID},false)
-                if ray.Hit and not ray.StartSolid and ray.Entity==held then
+                local ray=carryTrace(a.root,endpoint)
+                if ray and ray.Hit and not ray.StartSolid and ray.Entity==held then
                     -- The first ray validates an existing planted point. Hitting
                     -- another facet of the SAME held prop does not move that
                     -- point or rotate the wrist onto the new facet. Replan when
@@ -163,11 +225,17 @@ function K.FindNativeCarryContacts(ent,held,allowed,previous)
                     -- Native carry distance is not authored arm length. Use a
                     -- bounded best-reach pose rather than changing that distance
                     -- or stretching a limb to manufacture exact contact.
-                    local align=K.CarryAlignmentAvailable and K.CarryAlignmentAvailable(held)
-                    if distance<=a.reach+((align or not allowed.preserveBody)and 32*scale or 0) and distance>=a.minimum then
+                    local align=K.CarryAlignmentAvailable and K.CarryAlignmentAvailable(held,visual)
+                    -- Permit a small best-reach margin for articulated visual
+                    -- proxies at the native hold limit; arms never stretch.
+                    local margin=visual and align and 4*scale or 0
+                    local extra=align and (K.CarryAlignmentLimit and K.CarryAlignmentLimit() or 32)*scale
+                        or not allowed.preserveBody and 32*scale or 0
+                    if distance<=a.reach+extra+margin and distance>=a.minimum then
                         contacts[index]=anchor(ent,{arm=index,point=ray.HitPos,normal=ray.HitNormal,tangent=tangent,
                             entity=held,role="carry",score=distance,weight=1,collision=true,passive=true,
-                            preserveBody=allowed.preserveBody,bodyReach=16,bodyLean=35,
+                            preserveBody=allowed.preserveBody,bodyReach=16,bodyLean=35,carryVisual=visual,
+                            carryBoundsLow=boundsLow,carryBoundsHigh=boundsHigh,
                             targetModel=held:GetModel(),targetScale=held:GetModelScale()})
                         if planted then
                             contacts[index].localPoint,contacts[index].localNormal,contacts[index].localTangent=
@@ -296,7 +364,7 @@ end
 local function reader(ent)
     local state=active[ent]
     if not state or not enabled:GetBool() or not IsValid(LocalPlayer()) or
-        ent:GetPos():DistToSqr(LocalPlayer():GetPos())>math.Clamp(range:GetFloat(),128,2000)^2 then return end
+        ent:GetPos():DistToSqr(LocalPlayer():GetPos())>math.Clamp(range:GetFloat(),EVALUATION_DISTANCE_MIN,EVALUATION_DISTANCE_MAX)^2 then return end
     local allowed=K.PassiveEligibility(ent,true) if not allowed then return end
     local requested=K.PassiveInputRequested(ent)
     local result={}
@@ -309,7 +377,7 @@ local function reader(ent)
                 if not requested then c.lostAt=c.lostAt or CurTime() end
                 c.weight=K.PassiveContactWeight(c)
                 c.preserveBody=allowed.preserveBody or c.role=="carry" and c.entity~=NULL
-                    and K.CarryAlignmentAvailable and K.CarryAlignmentAvailable(c.entity) or nil
+                    and K.CarryAlignmentAssists and K.CarryAlignmentAssists(c.entity,c.carryVisual) or nil
                 result[index]=c
             end
         end
@@ -327,7 +395,7 @@ function K.StopPassive()
 end
 local function update(ent)
     local allowed=K.PassiveEligibility(ent,true) local lp=LocalPlayer()
-    if not allowed or not IsValid(lp) or ent:GetPos():DistToSqr(lp:GetPos())>math.Clamp(range:GetFloat(),128,2000)^2 then release(ent) return end
+    if not allowed or not IsValid(lp) or ent:GetPos():DistToSqr(lp:GetPos())>math.Clamp(range:GetFloat(),EVALUATION_DISTANCE_MIN,EVALUATION_DISTANCE_MAX)^2 then release(ent) return end
     local requested=K.PassiveInputRequested(ent)
     if not requested and not active[ent] then return end
     local state=active[ent] or {contacts={}}
@@ -344,7 +412,7 @@ local function update(ent)
             if now-old.lostAt<grace+math.Clamp(fade:GetFloat(),.15,1.5)+.2 then contacts[index]=old end
         end
     end
-    if held and K.UpdateCarryAlignment then K.PassiveStats.traces=K.PassiveStats.traces+K.UpdateCarryAlignment(ent,held,contacts)end
+    if held and K.UpdateCarryAlignment then K.PassiveStats.traces=K.PassiveStats.traces+K.UpdateCarryAlignment(ent,held,contacts) end
     if not next(contacts) then release(ent) return end
     state.contacts=contacts active[ent]=state
     K.AcquirePassive(ent,owner,reader)
@@ -360,29 +428,43 @@ hook.Add("Think","ContactIK.Passive",function()
         if K.StopCarryAlignment then K.StopCarryAlignment(true) end
         return
     end
+    if now<nextTick then return end
+    nextTick=now+math.Clamp(updateInterval:GetFloat(),.05,.5)
+    local lp=LocalPlayer()
+    local maximum=math.Clamp(math.floor(actorLimit:GetFloat()),1,MAX_PASSIVE_ACTORS)
+    local localRequested=IsValid(lp) and (active[lp]~=nil or K.PassiveInputRequested(lp))
+        and K.PassiveEligibility(lp,true)~=nil or false
+    if maximum~=previousLimit or localRequested~=previousLocal then
+        nextDiscovery=0 previousLimit,previousLocal=maximum,localRequested
+    end
     if now>=nextDiscovery then
-        local nearby={} local distances={} local lp=LocalPlayer()
-        local limit=math.Clamp(range:GetFloat(),128,2000)^2
+        local nearby={} local distances={}
+        local limit=math.Clamp(range:GetFloat(),EVALUATION_DISTANCE_MIN,EVALUATION_DISTANCE_MAX)^2
         local all=players:GetBool() and player.GetAll() or {}
         if npcs:GetBool() then for _,ent in ipairs(ents.FindByClass("npc_*")) do all[#all+1]=ent end end
         if IsValid(lp) then
             for _,ent in ipairs(all) do
                 local distance=ent:GetPos():DistToSqr(lp:GetPos())
-                if ent~=lp and distance<=limit and K.PassiveEligibility(ent,true) then nearby[#nearby+1]=ent distances[ent]=distance end
+                if ent~=lp and distance<=limit and (active[ent] or K.PassiveInputRequested(ent))
+                    and K.PassiveEligibility(ent,true) then nearby[#nearby+1]=ent distances[ent]=distance end
             end
             table.sort(nearby,function(a,b)return distances[a]<distances[b]end)
         end
         candidates={} local selected={}
-        for i=1,math.min(#nearby,31) do candidates[i]=nearby[i] selected[nearby[i]]=true end
+        local remoteMaximum=maximum-(localRequested and 1 or 0)
+        for i=1,math.min(#nearby,remoteMaximum) do candidates[i]=nearby[i] selected[nearby[i]]=true end
         for ent in pairs(active) do if ent~=lp and not selected[ent] then release(ent) end end
-        nextDiscovery=now+1 cursor=1
+        nextDiscovery=now+1
+        if cursor>#candidates then cursor=1 end
     end
-    if now<nextTick then return end nextTick=now+.1
     K.PassiveStats.traces=0 K.PassiveStats.updates=0
-    -- Local input gets a 0.1-second response without raising the four-subject budget.
-    local lp=LocalPlayer() local budget=4
-    if IsValid(lp) and (active[lp] or K.PassiveInputRequested(lp)) then
+    K.PassiveStats.limit=maximum K.PassiveStats.candidates=#candidates
+    -- Keep local input responsive within the same four-subject work budget.
+    local budget=4
+    if localRequested then
         update(lp) budget=budget-1 K.PassiveStats.updates=1
+    elseif IsValid(lp) and active[lp] then
+        release(lp)
     end
     for _=1,math.min(#candidates,budget) do
         if cursor>#candidates then cursor=1 end

@@ -3,6 +3,7 @@
 	"type": "tool",
 	"tags":
 	[
+		"build",
 		"fun"
 	]
 }

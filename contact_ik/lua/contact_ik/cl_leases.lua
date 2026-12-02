@@ -7,22 +7,61 @@ local leases = K.PoseLeases or setmetatable({}, {__mode="k"})
 K.PoseLeases=leases
 K.Reports = setmetatable({}, {__mode="k"})
 K.PoseCacheStats={hits=0,misses=0}
+local poseInputBoneCache=setmetatable({}, {__mode="k"})
 local function sameMatrix(a,b)
     if not a or not b then return not a and not b end
     local field=a.GetField
-    for row=1,4 do for col=1,4 do if field(a,row,col)~=field(b,row,col) then return false end end end
+    -- Bone transforms are affine 3x4 matrices; row four is always 0,0,0,1.
+    for row=1,3 do for col=1,4 do if field(a,row,col)~=field(b,row,col) then return false end end end
     return true
+end
+local function poseInputBones(model)
+    local rig=K.BoneHierarchy(model)
+    local cached=poseInputBoneCache[model]
+    if cached and cached.rig==rig and cached.descendants==rig.descendants then return cached.ids end
+    local included={}
+    local function include(id)
+        if id and id>=0 then included[id]=true end
+    end
+    local function includeSubtree(name)
+        local root=K.RigBone(model,name,rig)
+        if not root then return end
+        include(root)
+        for id in pairs(K.BoneDescendants(model,root,rig) or {}) do include(id) end
+    end
+    -- Passive contacts only read or transform the torso, pelvis pivot and arm
+    -- chains. Include fingers whose parent metadata may arrive late on newly
+    -- replicated NPC models; leg animation is unrelated to this pose.
+    includeSubtree("ValveBiped.Bip01_Spine")
+    include(K.RigBone(model,"ValveBiped.Bip01_Pelvis",rig))
+    for _,arm in ipairs(K.Arms or {}) do
+        includeSubtree(arm.prefix.."UpperArm")
+        include(K.RigBone(model,arm.prefix.."Forearm",rig))
+        include(K.RigBone(model,arm.prefix.."Hand",rig))
+        for finger=0,4 do
+            for joint=0,2 do
+                include(K.RigBone(model,arm.prefix.."Finger"..finger..(joint==0 and "" or tostring(joint)),rig))
+            end
+        end
+    end
+    local ids={}
+    for id in pairs(included) do ids[#ids+1]=id end
+    table.sort(ids)
+    poseInputBoneCache[model]={rig=rig,descendants=rig.descendants,ids=ids}
+    return ids
 end
 local function passivePose(model,contacts,state)
     -- Only the provider's automatic reader uses this cache. Generic API-1
     -- readers and explicit consumers retain their per-call semantics.
     if state.automaticOwner~=state.passiveOwner then return K.BuildContactsPose(model,contacts,state.passiveState) end
     local response=K.PassiveResponse(model,contacts)
+    local inputBones=poseInputBones(model)
     local cached=state.poseCache
     local valid=cached and cached.frame==FrameNumber() and cached.time==CurTime()
         and cached.model==model:GetModel() and cached.scale==model:GetModelScale()
         and cached.count==model:GetBoneCount()
         and cached.rate==response.rate and cached.settle==response.settle
+        and cached.inputBones==inputBones
     if valid then
         for index=1,2 do
             local a,b=contacts[index],cached.contacts[index]
@@ -32,21 +71,22 @@ local function passivePose(model,contacts,state)
         end
     end
     if valid then
-        for id,input in pairs(cached.inputs) do if not sameMatrix(model:GetBoneMatrix(id),input) then valid=false break end end
+        for _,id in ipairs(cached.inputBones) do
+            if not sameMatrix(model:GetBoneMatrix(id),cached.inputs[id]) then valid=false break end
+        end
     end
     if valid then K.PoseCacheStats.hits=K.PoseCacheStats.hits+1 return cached.pose,cached.report end
     K.PoseCacheStats.misses=K.PoseCacheStats.misses+1
     local pose,report=K.BuildContactsPose(model,contacts,state.passiveState)
     if next(pose) then
         local inputs,snapshot={},{}
-        -- Validate every incoming bone, including a rejected arm and body pivot.
-        -- Leaf animation/jiggle or a new render origin must invalidate reuse.
+        -- Cache only the incoming matrices that can affect the upper-body pose.
         local count=model:GetBoneCount()
-        for id=0,count-1 do local input=model:GetBoneMatrix(id)inputs[id]=input and Matrix(input)or false end
+        for _,id in ipairs(inputBones) do local input=model:GetBoneMatrix(id)inputs[id]=input and Matrix(input)or false end
         for index,c in pairs(contacts) do snapshot[index]={point=Vector(c.point),normal=Vector(c.normal),tangent=Vector(c.tangent),
             weight=c.weight,entity=c.entity,preserveBody=c.preserveBody,bodyReach=c.bodyReach,bodyLean=c.bodyLean}end
         state.poseCache={frame=FrameNumber(),time=CurTime(),model=model:GetModel(),scale=model:GetModelScale(),
-            count=count,rate=response.rate,settle=response.settle,contacts=snapshot,inputs=inputs,pose=pose,report=report}
+            count=count,rate=response.rate,settle=response.settle,contacts=snapshot,inputBones=inputBones,inputs=inputs,pose=pose,report=report}
     else state.poseCache=nil end
     return pose,report
 end

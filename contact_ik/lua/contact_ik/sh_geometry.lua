@@ -54,6 +54,13 @@ function F.CachedBoneDescendant(ent,bone,ancestor,rig)
     end
     return members[bone] or false
 end
+-- Iterate cached membership directly when transforming a subtree. The cache
+-- contains only topology, never animated matrices.
+function F.BoneDescendants(ent,ancestor,rig)
+    rig=rig or F.BoneHierarchy(ent)
+    F.CachedBoneDescendant(ent,ancestor,ancestor,rig)
+    return rig.descendants[ancestor]
+end
 function F.RefreshHierarchy(ent)
     local rig=F.BoneHierarchy(ent)
     if not rig.parents or not next(rig.pendingParents or {})or rig.parentRefreshFrame==FrameNumber()then return false end

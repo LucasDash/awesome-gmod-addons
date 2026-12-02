@@ -13,15 +13,18 @@ local function rotation(from, to)
         sine = 0
     end
     axis:Normalize()
-    local u = {axis.x, axis.y, axis.z}
-    local skew = {{0, -u[3], u[2]}, {u[3], 0, -u[1]}, {-u[2], u[1], 0}}
+    local x,y,z=axis.x,axis.y,axis.z
+    local oneMinus=1-cosine
     local result = Matrix()
-    for i = 1, 3 do
-        for j = 1, 3 do
-            result:SetField(i, j, (i == j and cosine or 0)
-                + (1 - cosine) * u[i] * u[j] + sine * skew[i][j])
-        end
-    end
+    result:SetField(1,1,cosine+oneMinus*x*x)
+    result:SetField(1,2,oneMinus*x*y-sine*z)
+    result:SetField(1,3,oneMinus*x*z+sine*y)
+    result:SetField(2,1,oneMinus*y*x+sine*z)
+    result:SetField(2,2,cosine+oneMinus*y*y)
+    result:SetField(2,3,oneMinus*y*z-sine*x)
+    result:SetField(3,1,oneMinus*z*x-sine*y)
+    result:SetField(3,2,oneMinus*z*y+sine*x)
+    result:SetField(3,3,cosine+oneMinus*z*z)
     return result
 end
 local function around(pivot, rot)
@@ -34,61 +37,97 @@ local function descendant(ply, bone, ancestor,rig)
     return F.CachedBoneDescendant(ply,bone,ancestor,rig)
 end
 F.BoneRotation, F.BoneAround, F.BoneDescendant = rotation, around, descendant
+local function transformSubtree(ply,matrices,ancestor,transform,rig)
+    for id in pairs(F.BoneDescendants(ply,ancestor,rig)) do
+        local matrix=matrices[id]
+        if matrix then matrices[id]=transform*matrix end
+    end
+end
+local fingerChainCache=setmetatable({}, {__mode="k"})
+local function fingerChains(ply,spec,hierarchy)
+    local cache=fingerChainCache[hierarchy]
+    if not cache or cache.descendants~=hierarchy.descendants then
+        cache={descendants=hierarchy.descendants,byArm={}}
+        fingerChainCache[hierarchy]=cache
+    end
+    local chains=cache.byArm[spec]
+    if chains then return chains end
+    chains={}
+    for finger=0,4 do
+        for joint=0,2 do
+            local suffix="Finger"..finger..(joint==0 and "" or tostring(joint))
+            local bone=F.RigBone(ply,spec.prefix..suffix,hierarchy)
+            if bone then
+                local child=joint<2 and F.RigBone(ply,spec.prefix.."Finger"..finger..(joint+1),hierarchy) or nil
+                chains[#chains+1]={bone=bone,child=child,finger=finger,joint=joint}
+            end
+        end
+    end
+    cache.byArm[spec]=chains
+    return chains
+end
+
+local function fingerDirection(flat,normal,angle,fraction)
+    local a=angle*fraction
+    return flat*math.cos(a)-normal*math.sin(a)
+end
+
+local function clearFinger(traceData,pivot,flat,normal,angle,length,fraction)
+    traceData.start=pivot
+    traceData.endpos=pivot+fingerDirection(flat,normal,angle,fraction)*length
+    local tr=util.TraceHull(traceData)
+    return not tr.Hit and not tr.StartSolid
+end
 
 local function fingerPose(ply, spec, matrices, normal, amount, passive,state)
     local limited = 0
     local hierarchy=F.BoneHierarchy(ply)
     state.fingerClearance=state.fingerClearance or {}
-    for finger = 0, 4 do
-        for joint = 0, 2 do
-            local suffix = "Finger" .. finger .. (joint == 0 and "" or tostring(joint))
-            local bone = F.RigBone(ply,spec.prefix .. suffix,hierarchy)
-            if bone and matrices[bone] then
-                local current = matrices[bone]
-                local pivot = current:GetTranslation()
-                local original = current:GetForward():GetNormalized()
-                local flat = passive and original or original - normal * original:Dot(normal)
-                if flat:LengthSqr() > 0.001 then
-                    flat:Normalize()
-                    local child = joint < 2 and F.RigBone(ply,spec.prefix .. "Finger" .. finger .. (joint + 1),hierarchy)
-                    local scale = ply:GetModelScale()
-                    local length = child and matrices[child] and pivot:Distance(matrices[child]:GetTranslation()) or 1.1 * scale
-                    local angle = math.rad((finger == 0 and 20 or (joint == 1 and 55 or 35)) * amount)
-                    local function direction(fraction)
-                        local a = angle * fraction
-                        return flat * math.cos(a) - normal * math.sin(a)
-                    end
-                    local fraction = 1
-                    if amount > 0.001 then
-                        local endpoint=pivot+direction(1)*length
-                        local cached=state.fingerClearance[bone]
-                        if cached and cached.frame==FrameNumber() and cached.pivot==pivot and cached.endpoint==endpoint and cached.scale==scale
-                            and cached.flat==flat and cached.normal==normal and cached.angle==angle and cached.length==length then
-                            fraction=cached.fraction limited=limited+cached.limited
-                        else
-                            local pad = Vector(0.18, 0.18, 0.18) * scale
-                            local function clear(value)
-                                local tr = util.TraceHull({start = pivot, endpos = pivot + direction(value) * length,
-                                    mins = -pad, maxs = pad, mask = MASK_SOLID, filter = ply})
-                                return not tr.Hit and not tr.StartSolid
+    local scale=ply:GetModelScale()
+    local traceData
+    if amount>0.001 then
+        local traceCache=state.fingerTrace
+        if not traceCache or traceCache.scale~=scale or traceCache.entity~=ply then
+            local pad=Vector(0.18,0.18,0.18)*scale
+            traceCache={scale=scale,entity=ply,data={mins=-pad,maxs=pad,mask=MASK_SOLID,filter=ply}}
+            state.fingerTrace=traceCache
+        end
+        traceData=traceCache.data
+    end
+    for _,chain in ipairs(fingerChains(ply,spec,hierarchy)) do
+        local bone,finger,joint=chain.bone,chain.finger,chain.joint
+        if matrices[bone] then
+            local current = matrices[bone]
+            local pivot = current:GetTranslation()
+            local original = current:GetForward():GetNormalized()
+            local flat = passive and original or original - normal * original:Dot(normal)
+            if flat:LengthSqr() > 0.001 then
+                flat:Normalize()
+                local child = chain.child
+                local length = child and matrices[child] and pivot:Distance(matrices[child]:GetTranslation()) or 1.1 * scale
+                local angle = math.rad((finger == 0 and 20 or (joint == 1 and 55 or 35)) * amount)
+                local fraction = 1
+                if amount > 0.001 then
+                    local endpoint=pivot+fingerDirection(flat,normal,angle,1)*length
+                    local cached=state.fingerClearance[bone]
+                    if cached and cached.frame==FrameNumber() and cached.pivot==pivot and cached.endpoint==endpoint and cached.scale==scale
+                        and cached.flat==flat and cached.normal==normal and cached.angle==angle and cached.length==length then
+                        fraction=cached.fraction limited=limited+cached.limited
+                    else
+                        if not clearFinger(traceData,pivot,flat,normal,angle,length,1) then
+                            local lo, hi = 0, 1
+                            for _ = 1, 5 do
+                                local mid = (lo + hi) * 0.5
+                                if clearFinger(traceData,pivot,flat,normal,angle,length,mid) then lo = mid else hi = mid end
                             end
-                            if not clear(1) then
-                                local lo, hi = 0, 1
-                                for _ = 1, 5 do
-                                    local mid = (lo + hi) * 0.5
-                                    if clear(mid) then lo = mid else hi = mid end
-                                end
-                                fraction, limited = lo, limited + 1
-                            end
-                            state.fingerClearance[bone]={frame=FrameNumber(),pivot=pivot,endpoint=endpoint,scale=scale,flat=flat,normal=normal,angle=angle,length=length,
-                                fraction=fraction,limited=fraction<1 and 1 or 0}
+                            fraction, limited = lo, limited + 1
                         end
-                    end
-                    local transform = around(pivot, rotation(original, direction(fraction)))
-                    for id, matrix in pairs(matrices) do
-                        if descendant(ply, id, bone,hierarchy) then matrices[id] = transform * matrix end
+                        state.fingerClearance[bone]={frame=FrameNumber(),pivot=pivot,endpoint=endpoint,scale=scale,flat=flat,normal=normal,angle=angle,length=length,
+                            fraction=fraction,limited=fraction<1 and 1 or 0}
                     end
                 end
+                local transform = around(pivot, rotation(original, fingerDirection(flat,normal,angle,fraction)))
+                transformSubtree(ply,matrices,bone,transform,hierarchy)
             end
         end
     end
@@ -129,14 +168,14 @@ local function freeHandPose(ply,contact,matrices,state)
         if clear.Hit or clear.StartSolid then return {status="free elbow blocked",presentationOnly=true} end
     end
     local transform=around(root,rotation(elbow-root,solved-root))
-    for id,m in pairs(matrices) do if descendant(ply,id,upper) then matrices[id]=transform*m end end
+    transformSubtree(ply,matrices,upper,transform)
     local newElbow,newWrist=matrices[fore]:GetTranslation(),matrices[hand]:GetTranslation()
     transform=around(newElbow,rotation(newWrist-newElbow,wanted-newElbow))
-    for id,m in pairs(matrices) do if descendant(ply,id,fore) then matrices[id]=transform*m end end
+    transformSubtree(ply,matrices,fore,transform)
     if brace then
         local frame=F.HandFrame(tr.HitNormal,tangent) frame:SetScale(matrices[hand]:GetScale()) frame:SetTranslation(matrices[hand]:GetTranslation())
         transform=frame*matrices[hand]:GetInverse()
-        for id,m in pairs(matrices) do if descendant(ply,id,hand) then matrices[id]=transform*m end end
+        transformSubtree(ply,matrices,hand,transform)
     end
     return {status=brace and "visual brace" or "balance",presentationOnly=true,index=index,
         upperLength=root:Distance(matrices[fore]:GetTranslation()),foreLength=matrices[fore]:GetTranslation():Distance(matrices[hand]:GetTranslation())}
@@ -276,22 +315,18 @@ function F.BuildArmPose(ply, contact, state)
         end
     end
     local upperTransform = around(root, rotation(elbow - root, solved - root))
-    for bone,matrix in pairs(matrices) do if descendant(ply,bone,upper,hierarchy) then matrices[bone]=upperTransform*matrix end end
+    transformSubtree(ply,matrices,upper,upperTransform,hierarchy)
     local newElbow = matrices[fore]:GetTranslation()
     local newWrist = matrices[hand]:GetTranslation()
     local lowerTransform = around(newElbow, rotation(newWrist - newElbow, wanted - newElbow))
-    for bone, matrix in pairs(matrices) do
-        if descendant(ply, bone, fore,hierarchy) then matrices[bone] = lowerTransform * matrix end
-    end
+    transformSubtree(ply,matrices,fore,lowerTransform,hierarchy)
     local handMatrix = matrices[hand]
     local desired = F.HandFrame(contact.normal, tangent)
     desired:SetAngles(LerpAngle(state.weight, handMatrix:GetAngles(), desired:GetAngles()))
     desired:SetScale(handMatrix:GetScale())
     desired:SetTranslation(handMatrix:GetTranslation())
     local handTransform = desired * handMatrix:GetInverse()
-    for bone, matrix in pairs(matrices) do
-        if descendant(ply, bone, hand,hierarchy) then matrices[bone] = handTransform * matrix end
-    end
+    transformSubtree(ply,matrices,hand,handTransform,hierarchy)
     local fingerLimit = (not contact.passive or state.curl>.001) and fingerPose(ply, spec, matrices, contact.normal, state.curl,contact.passive,state) or 0
     local free=contact.freeHand and freeHandPose(ply,contact,matrices,state) or nil
     local finalHand = matrices[hand]

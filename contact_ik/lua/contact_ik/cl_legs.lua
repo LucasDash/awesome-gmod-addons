@@ -1,5 +1,6 @@
 -- Independent limb presentation. Native visual traces; no gameplay hooks.
 local F=ContactIK
+local enabled=CreateClientConVar("contact_ik_legs","1",true,false,"Allow Contact IK leg poses requested by integrations")
 -- Follow the solved shin's authored foot frame, then permit bounded ankle swing
 -- and twist. A surface normal never authorizes arbitrary ankle rotation.
 function F.LimitedFootFrame(current,normal,tangent,swingLimit,twistLimit)
@@ -55,6 +56,7 @@ local function clearKnee(ent,root,knee,ankle,target,side,contact,tr,scale)
     end
 end
 function F.BuildFeetPose(ent, contact, state)
+    if not enabled:GetBool() then state.legs={} return nil,{status="leg IK disabled",contacts=0} end
     local output, reports, count = {}, {}, 0
     if not contact or math.abs(contact.normal.z) > 0.55 then return nil, {status="no wall", contacts=0} end
     local normal = contact.normal:GetNormalized()

@@ -2,15 +2,37 @@
 local K=ContactIK
 if K.StopCarryAlignment then K.StopCarryAlignment() end
 local enabled=CreateClientConVar("contact_ik_carry_alignment","1",true,false,"Visually bring native carried props into hand reach; collision stays native")
+local maxOffset=CreateClientConVar("contact_ik_carry_maxoffset","128",true,false,"Maximum visual carry alignment in model-scaled Source units",0,128)
+function K.CarryAlignmentLimit() return math.Clamp(maxOffset:GetFloat(),0,128) end
 local states=setmetatable({}, {__mode="k"})
 local function release(held,state)
-    if IsValid(held) and held.RenderOverride==state.draw then held.RenderOverride=nil end
+    local drawable=state.drawable or held
+    if IsValid(drawable) and drawable.RenderOverride==state.draw then drawable.RenderOverride=nil end
     states[held]=nil
 end
-function K.CarryAlignmentAvailable(held)
-    if not enabled:GetBool() or not IsValid(held) or held:GetRenderOrigin() then return false end
+function K.ReleaseCarryAlignment(held)
     local state=states[held]
-    return held.RenderOverride==nil or state~=nil and held.RenderOverride==state.draw
+    if state then release(held,state) end
+end
+-- Discovery runs from Think, outside BuildBonePositions. The visual child can
+-- retain matrices from its last translated draw even after the render origin
+-- is restored; rebuild them at its native origin before sampling hitboxes.
+function K.PrepareCarryVisual(held,visual)
+    if not IsValid(held) or not IsValid(visual) or visual:GetRenderOrigin() then return end
+    visual:InvalidateBoneCache()
+    visual:SetupBones()
+end
+function K.CarryAlignmentAvailable(held,visual)
+    local drawable=IsValid(visual) and visual or held
+    if not enabled:GetBool() or not IsValid(held) or not IsValid(drawable) or drawable:GetRenderOrigin() then return false end
+    local state=states[held]
+    if state and state.drawable~=drawable then return false end
+    return drawable.RenderOverride==nil or state~=nil and drawable.RenderOverride==state.draw
+end
+function K.CarryAlignmentAssists(held,visual)
+    local state=states[held]
+    return state~=nil and state.drawable==(IsValid(visual) and visual or held)
+        and (state.clearFraction or 0)>.01 and K.CarryAlignmentAvailable(held,visual)
 end
 local function desiredOffset(held,state)
     local ent=state.owner
@@ -19,7 +41,7 @@ local function desiredOffset(held,state)
     local tangent=(held:LocalToWorld(state.localPoint+state.localTangent)-point):GetNormalized()
     local wrist=K.TargetWrist(ent,state.arm,point,normal,tangent,state.profile)
     local delta=wrist-K.SubjectToWorld(ent,state.rootLocal)
-    return -delta:GetNormalized()*math.Clamp(delta:Length()-state.reach+2*state.scale,0,32*state.scale)
+    return -delta:GetNormalized()*math.Clamp(delta:Length()-state.reach+2*state.scale,0,state.limit)
 end
 local function advance(held,state)
     local owner=state.owner
@@ -37,7 +59,8 @@ local function advance(held,state)
 end
 function K.CarryAlignedPoint(held,point)
     local state=states[held]
-    if state and held.RenderOverride==state.draw and not held:GetRenderOrigin() then return point+advance(held,state) end
+    local drawable=state and state.drawable
+    if state and IsValid(drawable) and drawable.RenderOverride==state.draw and not drawable:GetRenderOrigin() then return point+advance(held,state) end
     return point
 end
 function K.RecordCarryPalm(ent,held,index,palm,target,weight)
@@ -50,7 +73,8 @@ function K.RecordCarryPalm(ent,held,index,palm,target,weight)
 end
 function K.CarryRenderedPoint(held,point)
     local state=states[held]
-    if not state or held.RenderOverride~=state.draw or held:GetRenderOrigin() then return point end
+    local drawable=state and state.drawable
+    if not state or not IsValid(drawable) or drawable.RenderOverride~=state.draw or drawable:GetRenderOrigin() then return point end
     local nominal=advance(held,state)
     if not state.releasedAt then
         local correction=Vector()local count=0 local origin=held:GetPos()
@@ -66,37 +90,43 @@ function K.CarryRenderedPoint(held,point)
         state.correction=correction
     end
     local offset=nominal+(state.correction or Vector())*(state.strength or 0)
-    if offset:Length()>32*state.scale then offset=offset:GetNormalized()*32*state.scale end
+    if offset:Length()>state.limit then offset=offset:GetNormalized()*state.limit end
     return point+offset
 end
 function K.UpdateCarryAlignment(ent,held,contacts)
-    if not K.CarryAlignmentAvailable(held) then return 0 end
+    local visual
+    for _,c in pairs(contacts) do if IsValid(c.carryVisual) then visual=c.carryVisual break end end
+    local old=states[held]
+    if old and old.drawable~=(visual or held) then release(held,old) end
+    if not K.CarryAlignmentAvailable(held,visual) then return 0 end
+    local drawable=visual or held
     local carry={}
     for index,c in pairs(contacts)do
         if c.entity==held and c.role=="carry" and c.localPoint and (not c.lostAt or K.PassiveContactWeight(c)>.15)then carry[index]=c end
     end
     contacts=carry if not next(contacts)then return 0 end
     local state=states[held]
-    if held:GetRenderOrigin() or held.RenderOverride and (not state or held.RenderOverride~=state.draw) then return 0 end
+    if drawable:GetRenderOrigin() or drawable.RenderOverride and (not state or drawable.RenderOverride~=state.draw) then return 0 end
     local chosen=state and contacts[state.arm]
     if not chosen then for _,c in pairs(contacts) do if not chosen or c.score<chosen.score then chosen=c end end end
     local a=K.SensingArm(ent,chosen.arm)if not a then return 0 end
     local spec={owner=ent,arm=chosen.arm,localPoint=chosen.localPoint,localNormal=chosen.localNormal,
         localTangent=chosen.localTangent,rootLocal=K.SubjectToLocal(ent,a.root),reach=a.reach,
-        scale=ent:GetModelScale(),profile=K.HandProfile(ent,chosen.arm),armMask={[1]=contacts[1]~=nil,[2]=contacts[2]~=nil}}
+        scale=ent:GetModelScale(),limit=K.CarryAlignmentLimit()*ent:GetModelScale(),profile=K.HandProfile(ent,chosen.arm),armMask={[1]=contacts[1]~=nil,[2]=contacts[2]~=nil}}
     local desired=desiredOffset(held,spec)
     local traces=0
     local clearFraction=1
     if desired:LengthSqr()>.001 then
-        local origin=held:GetPos()local low,high=held:WorldSpaceAABB()
+        local origin=held:GetPos()local low,high=chosen.carryBoundsLow,chosen.carryBoundsHigh
+        if not low or not high then low,high=drawable:WorldSpaceAABB() end
         local tr=util.TraceHull({start=origin,endpos=origin+desired,mins=low-origin,maxs=high-origin,
-            filter={ent,held},mask=MASK_SOLID})
+            filter={ent,held,drawable},mask=MASK_SOLID})
         clearFraction=tr.StartSolid and 0 or math.max((tr.Fraction or 1)-.02,0)
         desired=desired*clearFraction traces=1
     end
     if not state then
         if desired:LengthSqr()<.001 then return traces end
-        state={offset=Vector(),strength=0}
+        state={offset=Vector(),strength=0,drawable=drawable}
         state.draw=function(subject)
             if subject:GetRenderOrigin() then return subject:DrawModel() end
             -- SetRenderOrigin also changes GetPos while drawing. Restore it
@@ -105,22 +135,23 @@ function K.UpdateCarryAlignment(ent,held,contacts)
             subject:InvalidateBoneCache()
             local ok,err=pcall(subject.DrawModel,subject)
             subject:SetRenderOrigin(nil)subject:InvalidateBoneCache()
-            if not ok then release(subject,state)ErrorNoHalt(tostring(err).."\n")end
+            if not ok then release(held,state)ErrorNoHalt(tostring(err).."\n")end
         end
-        states[held]=state held.RenderOverride=state.draw
+        states[held]=state drawable.RenderOverride=state.draw
     end
     if state.owner~=ent then state.palms,state.correction=nil,nil end
     for key,value in pairs(spec)do state[key]=value end
     state.desired,state.clearFraction=desired,clearFraction
     return traces
 end
+
 function K.StopCarryAlignment(keepHook)
     if not keepHook then hook.Remove("Think","ContactIK.CarryAlignment")end
     for held,state in pairs(states) do release(held,state)end
 end
 hook.Add("Think","ContactIK.CarryAlignment",function()
     for held,state in pairs(states) do
-        if not IsValid(held) or held.RenderOverride~=state.draw then release(held,state)
+        if not IsValid(held) or not IsValid(state.drawable) or state.drawable.RenderOverride~=state.draw then release(held,state)
         else
             advance(held,state)
             if state.releasedAt and (state.offset:LengthSqr()<.0001 or CurTime()-state.releasedAt>1) then release(held,state)end
